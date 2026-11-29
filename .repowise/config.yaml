@@ -1,0 +1,11 @@
+# Copy to .repowise/config.yaml with `repowise init` if prompted to configure.
+embedder: mock
+editor_setup: false
+provider: mock
+decisions:
+  llm: false
+refactoring:
+  llm:
+    enabled: false
+mcp:
+  tools: lean
