@@ -9,7 +9,8 @@ import pytest
 from sist2_script_presidio import cli
 from sist2_script_presidio.chunking import text_chunks
 from sist2_script_presidio.config import Config, ConfigurationError, load_config
-from sist2_script_presidio.pipeline import IndexError as ScanIndexError, run_pipeline
+from sist2_script_presidio.pipeline import IndexError as ScanIndexError
+from sist2_script_presidio.pipeline import run_pipeline
 from sist2_script_presidio.tagging import desired_tags, is_owned_tag, merge_tags
 
 

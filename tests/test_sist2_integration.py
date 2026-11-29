@@ -93,7 +93,11 @@ def _image_only_pdf(jpeg: bytes, width: int, height: int) -> bytes:
             + jpeg
             + b"\nendstream"
         ),
-        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"endstream",
+        b"<< /Length "
+        + str(len(content)).encode()
+        + b" >>\nstream\n"
+        + content
+        + b"endstream",
     ]
     parts = [b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"]
     offsets = [0]
