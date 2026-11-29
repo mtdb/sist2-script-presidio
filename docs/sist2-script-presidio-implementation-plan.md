@@ -385,8 +385,3 @@ Required handoff: working source, reproducible install instructions, sample conf
 - Gitleaks or another independent secrets detector; credentials are a separate classification domain.
 - Privacy dashboard, optional status tags, Elasticsearch compatibility, performance tuning, and an upstream contribution/discussion once the independent extension is demonstrably useful.
 
----
-
-## Agent kickoff prompt
-
-Implement `sist2-script-presidio` in the current repository following this specification. Start by inspecting the repository and the pinned upstream contracts in section 3. Then implement and execute the compatibility spike and progress through the milestones, keeping changes small and testable. Use genuine sist2 indexes and synthetic data only. Do not invent APIs, claim tests that were not executed, expose raw PII, modify sist2 core or expand the MVP beyond the stated scope. If upstream behavior differs from this plan, prioritize the tested upstream contract, document the decision and retain the acceptance criteria. At completion, provide the working implementation, exact setup/run/test commands, verified compatibility, test results, remaining limitations and a short summary of architectural choices.
