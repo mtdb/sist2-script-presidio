@@ -169,8 +169,10 @@ under CPython 3.12.13 with pip unavailable on `PATH`. The actual
 Node 24.16.0 with an isolated `DATA_FOLDER`, a synthetic index and a local clone
 of this repository. It ran the cloned `setup.sh` and `run.sh`, returned 0,
 reported admin progress `done=1/count=1`, and forwarded aggregate
-`updated_tags=1`. The Docker daemon was inaccessible, so the admin Docker image,
-HTTP service and scheduled job queue were not run end-to-end.
+`updated_tags=1`. A final run hid uv from the task's `PATH` and used a Python
+without pip; the task completed with the checksum-verified bootstrap as well.
+The Docker daemon was inaccessible, so the admin Docker image, HTTP service and
+scheduled job queue were not run end-to-end.
 
 ## Remaining runtime limits
 
