@@ -48,6 +48,17 @@ retry and make the final exit status 1. Database/schema/setup failures fail the
 run. Successful batches remain committed after interruption; SQLite rolls
 back an open transaction when the connection closes.
 
+Document failures increment `stale_documents`; `tagged_documents` still counts
+plugin tags retained on documents whose latest analysis failed or was partial.
+Those counters make retained findings visible without exposing match values.
+
+SIGINT and SIGTERM request a stop between document units. The current bounded
+batch is committed consistently, the run reports `interrupted=1`, and exits 1;
+start the command again to process the remaining documents.
+
+`--stats` includes aggregate `tag_sync_seconds` and `duration_seconds`; neither
+contains document text, names, match values or cache fingerprints.
+
 The KV adapter has no delete method. Deleted-document state is not pruned, so
 orphan keys can accumulate; they contain only HMAC fingerprints, categories,
 status and compact version metadata. Rebuild the scan index if you need to
@@ -58,9 +69,11 @@ discard all plugin state.
 The pinned admin source runs `setup.sh` in the script directory, then calls
 `run.sh INDEX [extra args]` from that directory. Both scripts resolve their
 repository paths; `run.sh` uses the dedicated `.venv`. When uv is absent, setup
-bootstraps uv into repository-local `.tools` without installing global
-packages. The pinned admin image's Python 3.12 line is supported. The live
-admin task service was not available for an end-to-end run.
+downloads checksum-verified uv 0.11.26 into repository-local `.tools` without
+using pip for bootstrapping. The pinned admin image's Python 3.12 line is
+supported. The pinned `UserScriptTask` source was executed against a synthetic
+index; the Docker image, HTTP service and scheduled job queue were not available
+for an end-to-end run.
 
 ## Models and licenses
 

@@ -1,11 +1,15 @@
 """Fast tests for config, tag ownership and bounded chunking."""
 
+import signal
+import threading
 from pathlib import Path
 
 import pytest
 
+from sist2_script_presidio import cli
 from sist2_script_presidio.chunking import text_chunks
-from sist2_script_presidio.config import ConfigurationError, load_config
+from sist2_script_presidio.config import Config, ConfigurationError, load_config
+from sist2_script_presidio.pipeline import IndexError as ScanIndexError, run_pipeline
 from sist2_script_presidio.tagging import desired_tags, is_owned_tag, merge_tags
 
 
@@ -19,6 +23,13 @@ def test_configuration_rejects_unknown_keys(tmp_path: Path) -> None:
     path = tmp_path / "invalid.yaml"
     path.write_text("schema_version: 1\nunknown: true\n", encoding="utf-8")
     with pytest.raises(ConfigurationError, match="unknown configuration keys"):
+        load_config(path)
+
+
+def test_configuration_rejects_chunks_above_spacy_limit(tmp_path: Path) -> None:
+    path = tmp_path / "oversized-chunk.yaml"
+    path.write_text("analysis:\n  chunk_chars: 1000001\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="spaCy limit"):
         load_config(path)
 
 
@@ -58,3 +69,24 @@ def test_malformed_tags_are_not_overwritten() -> None:
         merge_tags("manual.keep", [])
     with pytest.raises(ValueError, match="entries must be strings"):
         merge_tags(["manual.keep", 3], [])
+
+
+def test_sigterm_requests_a_clean_pipeline_stop(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def stop_during_run(*_args: object, **kwargs: object) -> dict[str, int]:
+        stop_event = kwargs["stop_event"]
+        assert isinstance(stop_event, threading.Event)
+        signal.raise_signal(signal.SIGTERM)
+        return {"failed": 0, "interrupted": int(stop_event.is_set())}
+
+    monkeypatch.setattr(cli, "run_pipeline", stop_during_run)
+    assert cli.main(["synthetic.sist2"]) == 1
+    assert "interrupted=1" in capsys.readouterr().err
+
+
+def test_missing_index_fails_without_creating_a_file(tmp_path: Path) -> None:
+    index_path = tmp_path / "missing.sist2"
+    with pytest.raises(ScanIndexError, match="does not exist"):
+        run_pipeline(index_path, Config())
+    assert not index_path.exists()

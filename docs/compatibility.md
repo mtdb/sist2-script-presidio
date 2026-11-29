@@ -14,6 +14,7 @@
 | spaCy | 3.8 series, locked exact version in `uv.lock` | [spaCy docs](https://spacy.io/usage) |
 | English model | `en_core_web_sm` 3.8.0 | [upstream model metadata](https://github.com/explosion/spacy-models/blob/master/meta/en_core_web_sm-3.8.0.json) |
 | Spanish model | `es_core_news_md` 3.8.0 | [upstream model metadata](https://github.com/explosion/spacy-models/blob/master/meta/es_core_news_md-3.8.0.json) |
+| Setup fallback | uv 0.11.26, official Linux archive SHA-256 checked by `setup.sh` | [official release assets and checksums](https://github.com/astral-sh/uv/releases/tag/0.11.26) |
 
 Current CLIP and SBERT scripts use sist2-python 2.1. Whisper still pins 2.0.
 The plugin follows 2.1, which was inspected and tested directly. The adapter
@@ -96,9 +97,33 @@ repository and had SHA-256
 synthetic raster made with ImageMagick contained `NIF 12345678Z` and
 `AAA123456`. The scan stored `Synthetic record. NIF 12345678Z. AAA123456.` in
 `content`; the plugin added `pii.identity.es_nif.#dc2626` and
-`pii.identity.es_passport.#dc2626`. The test is reproducible with
-`SIST2_BIN` and `SIST2_TESSDATA` set and is automated as
-`test_genuine_sist2_ocr_content_is_analyzed`.
+`pii.identity.es_passport.#dc2626`. The end-to-end OCR acceptance test also
+adds synthetic manual and CLIP tags, verifies a repeat-run cache hit, runs
+`sqlite-index`, starts the pinned web command through tag synchronization, and
+joins the search `tag` relation to `document_index` to confirm the OCR document
+is present under its NIF filter. It then replaces the raster with synthetic
+text without selected identifiers, performs an incremental OCR scan, reruns
+the plugin and normal search refresh, and verifies the PII filter association
+is gone while both unrelated tags remain. Reproduce it with `SIST2_BIN` and
+`SIST2_TESSDATA` set:
+
+```sh
+SIST2_BIN=/path/to/sist2 SIST2_TESSDATA=/path/to/tessdata \
+  ./.venv/bin/pytest -q tests/test_sist2_integration.py -k ocr
+```
+
+This verifies backend filter membership and removal for synthetic OCR content.
+The interactive web search UI query itself remains unverified because this
+environment blocks local socket binding.
+
+A separate synthetic image-only PDF was scanned with `--ocr-ebooks` and
+`--ocr-lang eng`. The pinned scanner stored OCR text containing the synthetic
+phone number, and Presidio added its phone category tag. Reproduce it with:
+
+```sh
+SIST2_BIN=/path/to/sist2 SIST2_TESSDATA=/path/to/tessdata \
+  ./.venv/bin/pytest -q tests/test_sist2_integration.py -k scanned_pdf
+```
 
 ### Differences from the proposal
 
@@ -136,11 +161,16 @@ Current CLIP/SBERT script sources use sist2-python 2.1, which is the plugin pin.
 
 This evidence prompted the deliberate metadata change from Python `>=3.13` to
 `>=3.12`. CPython 3.12.13 was tested. The admin image does not install uv, so
-`setup.sh` bootstraps pinned uv 0.11.26 into the repository-local `.tools`
-directory (via pip `--target`) and creates `.venv` without installing global
-packages. This bootstrap path was executed under CPython 3.12.13. The actual
-admin container/task service is not available here, so task success and
-scheduling were not run end-to-end.
+`setup.sh` downloads the official uv 0.11.26 Linux archive into a private,
+repository-local `.tools` directory, checks its published SHA-256 and creates
+`.venv`. It does not invoke pip for this bootstrap. The fallback was executed
+under CPython 3.12.13 with pip unavailable on `PATH`. The actual
+`sist2-admin/server/tasks.js` `UserScriptTask` was also executed directly under
+Node 24.16.0 with an isolated `DATA_FOLDER`, a synthetic index and a local clone
+of this repository. It ran the cloned `setup.sh` and `run.sh`, returned 0,
+reported admin progress `done=1/count=1`, and forwarded aggregate
+`updated_tags=1`. The Docker daemon was inaccessible, so the admin Docker image,
+HTTP service and scheduled job queue were not run end-to-end.
 
 ## Remaining runtime limits
 
@@ -149,13 +179,17 @@ scheduling were not run end-to-end.
 | CPython 3.12.13 | Tested; `uv.lock` resolved and setup fallback executed |
 | CPython 3.13.14 | Lock was initially resolved with this interpreter; not final test runtime |
 | CPython 3.14 | Not tested |
-| sist2-admin task lifecycle | Source contract inspected; no admin instance available |
+| sist2-admin `UserScriptTask` | Pinned task class executed with synthetic index; Docker service/scheduling not tested |
 | sist2 4.2.3 CLI and SQLite search backend | Tested with synthetic native text |
 | Synthetic OCR image with English trained data | Tested |
-| OCR scanned PDFs / Spanish OCR | Not tested |
+| Synthetic image-only PDF with English OCR | Tested with `--ocr-ebooks` |
+| Spanish OCR | Not tested |
 | Interactive web UI | Not tested; sandbox rejected local socket binding |
 | Elasticsearch backend | Not a v0.1 guarantee |
 
-The integration gate is a release candidate, not full MVP completion: the
-required synthetic OCR-to-filter path, actual admin task lifecycle, and
-interactive UI query remain outstanding.
+The required synthetic OCR-to-filter-membership, repeat-run cache and
+incremental-removal paths are verified. The pinned admin user-script task code
+also completed setup, run, exit handling and progress parsing against a
+synthetic index. The admin Docker service and interactive UI remain deployment
+checks outside this environment; search filter membership was verified with a
+query against the real SQLite search index.

@@ -7,7 +7,8 @@ source files, repeat OCR, send text to a service, or change sist2 core.
 ## Requirements and setup
 
 - Linux, Python 3.12+, and [uv](https://docs.astral.sh/uv/) (setup bootstraps
-  pinned uv 0.11.26 locally when it is absent).
+  checksum-verified uv 0.11.26 locally when absent; that fallback needs `curl`,
+  `tar`, and `sha256sum` and supports x86_64/aarch64 Linux).
 - A sist2 4.2.3 or compatible scan index. Install the `sist2` executable
   separately; the plugin never installs it.
 - Enough disk space for the Python environment and both spaCy models.
@@ -98,4 +99,5 @@ committed feature branch:
 Compatibility evidence and unverified cases are in
 [docs/compatibility.md](docs/compatibility.md). See
 [docs/operations.md](docs/operations.md) and
-[docs/privacy.md](docs/privacy.md) before using this with a real index.
+[docs/privacy.md](docs/privacy.md) before using this with a real index. The
+synthetic performance baseline is in [docs/benchmark.md](docs/benchmark.md).

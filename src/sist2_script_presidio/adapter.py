@@ -24,7 +24,7 @@ class Descriptor(Protocol):
 
 
 class Sist2IndexAdapter:
-    """Small typed wrapper for the public adapter methods verified in v2.0."""
+    """Typed wrapper for the public adapter methods verified in sist2-python 2.1."""
 
     def __init__(self, path: Path) -> None:
         module = importlib.import_module("sist2")

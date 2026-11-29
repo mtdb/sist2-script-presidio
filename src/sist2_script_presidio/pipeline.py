@@ -12,6 +12,7 @@ import os
 import secrets
 import shutil
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -100,7 +101,9 @@ def _secure_backup(source: Path) -> Path:
             sqlite3.connect(target) as dst,
         ):
             src.backup(dst)
-    except Exception:
+    except (
+        Exception
+    ):  # Clean up every backup artifact, then preserve the startup failure.
         shutil.rmtree(directory, ignore_errors=True)
         raise
     return target
@@ -148,10 +151,10 @@ def run_pipeline(
     force: bool = False,
     dry_run: bool = False,
     progress: Callable[[int, int], None] = print_sist2_progress,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, int | float]:
     """Analyze and tag an index, returning aggregate counters only."""
     started = time.monotonic()
-    analyzer = analyzer_factory(config)
     if not index_path.is_file():
         raise IndexError("index path does not exist or is not a regular file")
     import sqlite3
@@ -202,9 +205,10 @@ def run_pipeline(
     except sqlite3.Error as exc:
         raise IndexError("index is not a readable SQLite database") from exc
 
+    analyzer = analyzer_factory(config)
     with _index_lock(index_path):
         return _run_locked(
-            index_path, config, analyzer, force, dry_run, progress, started
+            index_path, config, analyzer, force, dry_run, progress, started, stop_event
         )
 
 
@@ -216,6 +220,7 @@ def _run_locked(
     dry_run: bool,
     progress: Callable[[int, int], None],
     started: float,
+    stop_event: threading.Event | None,
 ) -> dict[str, int | float]:
     working_path = _secure_backup(index_path) if dry_run else index_path
     counters = _new_counters()
@@ -225,7 +230,7 @@ def _run_locked(
         index.conn.execute(f"PRAGMA busy_timeout={config.processing.busy_timeout_ms}")
         total = index.document_count()
         key, config_hash, identity_valid = _prepare_state(index, config, counters)
-        _process_documents(
+        tag_sync_seconds = _process_documents(
             index,
             config,
             analyzer,
@@ -236,10 +241,12 @@ def _run_locked(
             progress,
             total,
             counters,
+            stop_event,
         )
         progress(counters["visited"], total)
         summary: dict[str, int | float] = dict(counters)
         summary["duration_seconds"] = round(time.monotonic() - started, 3)
+        summary["tag_sync_seconds"] = round(tag_sync_seconds, 3)
         return summary
     finally:
         if index is not None:
@@ -263,7 +270,9 @@ def _new_counters() -> Counter[str]:
         "malformed_content",
         "malformed_filename",
         "malformed_tags",
+        "stale_documents",
         "state_invalidated",
+        "interrupted",
     )
     return Counter(dict.fromkeys(keys, 0))
 
@@ -307,10 +316,15 @@ def _process_documents(
     progress: Callable[[int, int], None],
     total: int,
     counters: Counter[str],
-) -> None:
+    stop_event: threading.Event | None,
+) -> float:
     pending = 0
     batch_changed = False
+    tag_sync_seconds = 0.0
     for doc in index.document_iter():
+        if stop_event is not None and stop_event.is_set():
+            counters["interrupted"] = 1
+            break
         counters["visited"] += 1
         processed, changed = _process_document(
             index,
@@ -327,24 +341,32 @@ def _process_documents(
             pending += 1
         batch_changed |= changed
         if pending >= config.processing.commit_batch_size:
-            _commit_batch(index, batch_changed)
+            tag_sync_seconds += _commit_batch(index, batch_changed)
             pending, batch_changed = 0, False
         progress(counters["visited"], total)
+        if stop_event is not None and stop_event.is_set():
+            counters["interrupted"] = 1
+            break
         if counters["failed"] >= config.processing.max_error_count:
             break
     if pending:
-        _commit_batch(index, batch_changed)
+        tag_sync_seconds += _commit_batch(index, batch_changed)
+    return tag_sync_seconds
 
 
 def _record_failure(counters: Counter[str], category: str) -> None:
     counters["failed"] += 1
     counters[category] += 1
+    counters["stale_documents"] += 1
 
 
-def _commit_batch(index: Sist2IndexAdapter, changed: bool) -> None:
+def _commit_batch(index: Sist2IndexAdapter, changed: bool) -> float:
+    sync_started = time.monotonic()
     if changed:
         index.sync_tag_table()
+    sync_seconds = time.monotonic() - sync_started if changed else 0.0
     index.commit()
+    return sync_seconds
 
 
 def _process_document(
@@ -363,11 +385,12 @@ def _process_document(
         return False, False
     if _is_cached(data, config_hash, identity_valid, force):
         counters["cache_hits"] += 1
-        counters["tagged_documents"] += int(any(map(is_owned_tag, data.json_tags)))
+        counters["tagged_documents"] += int(any(map(is_owned_tag, data.existing_tags)))
         return False, False
     counters["analyzed"] += 1
     result = _analyze_document(data, config, analyzer, counters)
     if result is None:
+        counters["tagged_documents"] += int(any(map(is_owned_tag, data.existing_tags)))
         return False, False
     entities, status, partial = result
     desired = desired_tags(entities, config.tags.color)
@@ -381,7 +404,7 @@ def _process_document(
         data.doc.json_data["tag"] = new_tags
         index.update_document(data.doc)
         counters["updated_tags"] += 1
-    counters["tagged_documents"] += int(bool(entities))
+    counters["tagged_documents"] += int(any(map(is_owned_tag, new_tags)))
     _store_state(index, data, config_hash, status, new_tags)
     return True, changed
 
@@ -461,7 +484,9 @@ def _analyze_document(
         counters["analyzed_text"] += 1
         try:
             entities.update(_analyze_field(analyzer, text, config))
-        except Exception:
+        except (
+            Exception
+        ):  # Engine exceptions may contain input text; retain tags and retry.
             _record_failure(counters, "analysis_errors")
             return None
     else:
@@ -469,7 +494,9 @@ def _analyze_document(
     if data.filename:
         try:
             entities.update(_analyze_field(analyzer, data.filename, config))
-        except Exception:
+        except (
+            Exception
+        ):  # Do not persist success if optional filename analysis failed.
             _record_failure(counters, "analysis_errors")
             return None
     counters["partial"] += int(partial)

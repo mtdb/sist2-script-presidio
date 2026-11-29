@@ -1501,6 +1501,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "sist2-python" },
     { name = "spacy" },
+    { name = "tldextract" },
 ]
 
 [package.dev-dependencies]
@@ -1520,6 +1521,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.2,<7" },
     { name = "sist2-python", git = "https://github.com/sist2app/sist2-python.git?rev=2.1" },
     { name = "spacy", specifier = ">=3.8.11,<3.9" },
+    { name = "tldextract", specifier = "==5.4.0" },
 ]
 
 [package.metadata.requires-dev]

@@ -14,6 +14,9 @@ class ConfigurationError(ValueError):
     """Raised when a user configuration is invalid."""
 
 
+MAX_SPACY_CHUNK_CHARS = 1_000_000
+
+
 @dataclass(frozen=True)
 class NLPConfig:
     models: dict[str, str] = field(
@@ -215,9 +218,11 @@ def _chunk_settings(raw: dict[str, Any], defaults: Config) -> tuple[int, int, in
     if (
         isinstance(chunk_chars, bool)
         or not isinstance(chunk_chars, int)
-        or chunk_chars < 128
+        or not 128 <= chunk_chars <= MAX_SPACY_CHUNK_CHARS
     ):
-        raise ConfigurationError("chunk_chars must be an integer of at least 128")
+        raise ConfigurationError(
+            "chunk_chars must be between 128 and the spaCy limit of 1000000"
+        )
     if (
         isinstance(overlap_chars, bool)
         or not isinstance(overlap_chars, int)
