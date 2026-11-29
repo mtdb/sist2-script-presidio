@@ -19,3 +19,5 @@ htmlcov/
 !.repowise/teams.yaml
 !.repowise/decisions.yaml
 !.repowise/health-rules.json
+.github/copilot-instructions.md
+.gitignore

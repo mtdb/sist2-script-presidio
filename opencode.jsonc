@@ -1,9 +1,10 @@
 {
   "mcp": {
-    "repowise": {
-      "type": "local",
-      "command": ["repowise", "mcp", ".", "--transport", "stdio"],
-      "enabled": true
+    "servers": {
+      "repowise": {
+        "type": "local",
+        "command": ["repowise", "mcp", ".", "--transport", "stdio"],
+      }
     }
   }
 }

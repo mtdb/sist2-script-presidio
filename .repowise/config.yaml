@@ -1,6 +1,5 @@
-# Copy to .repowise/config.yaml with `repowise init` if prompted to configure.
 embedder: mock
-editor_setup: false
+editor_setup: true
 provider: mock
 decisions:
   llm: false
@@ -9,3 +8,10 @@ refactoring:
     enabled: false
 mcp:
   tools: lean
+distill:
+  commands:
+    enabled: false
+hooks:
+  read_skeleton: false
+  search_digest: false
+  read_reread: false
