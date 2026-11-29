@@ -16,6 +16,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,18 @@ from sist2_script_presidio.tagging import desired_tags, is_owned_tag, merge_tags
 STATE_PREFIX = "presidio:v1:doc:"
 META_KEY = "presidio:v1:meta"
 STATE_VERSION = 1
+
+
+@dataclass
+class DocumentData:
+    doc: Any
+    text: str
+    filename: str | None
+    fingerprint: str
+    old_state: dict[str, Any]
+    json_tags: list[str]
+    existing_tags: list[str]
+    table_mismatch: bool
 
 
 class IndexError(RuntimeError):
@@ -205,206 +218,25 @@ def _run_locked(
     started: float,
 ) -> dict[str, int | float]:
     working_path = _secure_backup(index_path) if dry_run else index_path
-    counters: Counter[str] = Counter(
-        {
-            key: 0
-            for key in (
-                "visited",
-                "analyzed",
-                "analyzed_text",
-                "cache_hits",
-                "no_text",
-                "partial",
-                "tagged_documents",
-                "updated_tags",
-                "failed",
-                "analysis_errors",
-                "malformed_content",
-                "malformed_filename",
-                "malformed_tags",
-                "state_invalidated",
-            )
-        }
-    )
-    batch_size = config.processing.commit_batch_size
+    counters = _new_counters()
     index: Sist2IndexAdapter | None = None
     try:
         index = Sist2IndexAdapter(working_path)
         index.conn.execute(f"PRAGMA busy_timeout={config.processing.busy_timeout_ms}")
         total = index.document_count()
-        key = _index_key(index)
-        config_hash = _config_fingerprint(config)
-        descriptor_id = str(index.descriptor.id)
-        meta_raw = index.get(META_KEY)
-        try:
-            meta: dict[str, Any] = json.loads(meta_raw) if meta_raw else {}
-        except json.JSONDecodeError:
-            meta = {}
-        if meta and (
-            meta.get("index_id") != descriptor_id or meta.get("schema") != STATE_VERSION
-        ):
-            # The adapter has no delete API; ignore the old per-document states.
-            counters["state_invalidated"] += 1
-        identity_valid = bool(meta) and (
-            meta.get("index_id") == descriptor_id
-            and meta.get("schema") == STATE_VERSION
+        key, config_hash, identity_valid = _prepare_state(index, config, counters)
+        _process_documents(
+            index,
+            config,
+            analyzer,
+            key,
+            config_hash,
+            identity_valid,
+            force,
+            progress,
+            total,
+            counters,
         )
-        current_meta = {
-            "schema": STATE_VERSION,
-            "index_id": descriptor_id,
-            "config": config_hash,
-        }
-        index.set(META_KEY, json.dumps(current_meta, sort_keys=True))
-
-        pending = 0
-        batch_changed = False
-        for doc in index.document_iter():
-            counters["visited"] += 1
-            content = doc.json_data.get("content")
-            if content is not None and not isinstance(content, str):
-                counters["failed"] += 1
-                counters["malformed_content"] += 1
-                progress(counters["visited"], total)
-                if counters["failed"] >= config.processing.max_error_count:
-                    break
-                continue
-            text = content or ""
-            filename: str | None = None
-            if config.analysis.include_filename:
-                name = doc.json_data.get("name")
-                if name is not None and not isinstance(name, str):
-                    counters["failed"] += 1
-                    counters["malformed_filename"] += 1
-                    progress(counters["visited"], total)
-                    if counters["failed"] >= config.processing.max_error_count:
-                        break
-                    continue
-                filename = name
-            fingerprint = _input_fingerprint(
-                key, text, filename if config.analysis.include_filename else None
-            )
-            old_state_raw = index.get(f"{STATE_PREFIX}{doc.id}")
-            try:
-                old_state: dict[str, Any] = (
-                    json.loads(old_state_raw) if old_state_raw else {}
-                )
-            except json.JSONDecodeError:
-                old_state = {}
-            json_tags = doc.json_data.get("tag")
-            if json_tags is not None and not isinstance(json_tags, list):
-                counters["failed"] += 1
-                counters["malformed_tags"] += 1
-                progress(counters["visited"], total)
-                if counters["failed"] >= config.processing.max_error_count:
-                    break
-                continue
-            try:
-                merge_tags(json_tags or [], [])
-            except ValueError:
-                counters["failed"] += 1
-                counters["malformed_tags"] += 1
-                progress(counters["visited"], total)
-                if counters["failed"] >= config.processing.max_error_count:
-                    break
-                continue
-            table_tags = index.document_tags(doc.id)
-            existing_tags = list(dict.fromkeys((json_tags or []) + table_tags))
-            tag_table_mismatch = set(json_tags or []) != set(table_tags)
-            state_matches = (
-                not force
-                and identity_valid
-                and old_state.get("status") in {"success", "no_text"}
-                and old_state.get("input") == fingerprint
-                and old_state.get("config") == config_hash
-                and old_state.get("doc_version") == doc.version
-                and old_state.get("tags") == _tag_state(json_tags or [])
-                and set(json_tags or []) == set(table_tags)
-            )
-            if state_matches:
-                counters["cache_hits"] += 1
-                counters["tagged_documents"] += int(
-                    any(is_owned_tag(tag) for tag in (json_tags or []))
-                )
-                progress(counters["visited"], total)
-                continue
-
-            counters["analyzed"] += 1
-            analysis_fields: list[str] = []
-            if not text.strip():
-                entity_types: set[str] = set()
-                status = "no_text"
-                counters["no_text"] += 1
-                partial = False
-            else:
-                analyzed_text = text
-                partial = bool(
-                    config.analysis.max_document_chars
-                    and len(text) > config.analysis.max_document_chars
-                )
-                if partial:
-                    analyzed_text = text[: config.analysis.max_document_chars]
-                analysis_fields.append(analyzed_text)
-                status = "partial" if partial else "success"
-                counters["partial"] += int(partial)
-                counters["analyzed_text"] += 1
-            if filename:
-                analysis_fields.append(filename)
-            entity_types = set()
-            try:
-                for field_text in analysis_fields:
-                    entity_types.update(_analyze_field(analyzer, field_text, config))
-            except Exception:
-                counters["failed"] += 1
-                counters["analysis_errors"] += 1
-                progress(counters["visited"], total)
-                if counters["failed"] >= config.processing.max_error_count:
-                    break
-                continue
-            desired = desired_tags(entity_types, config.tags.color)
-            if partial:
-                prior_owned = [
-                    f"{tag.split('.#', 1)[0]}.{config.tags.color}"
-                    for tag in (existing_tags or [])
-                    if is_owned_tag(tag)
-                ]
-                desired = sorted(set(desired) | set(prior_owned))
-            new_tags = merge_tags(existing_tags, desired)
-            if new_tags != (json_tags or []):
-                doc.json_data["tag"] = new_tags
-                index.update_document(doc)
-                counters["updated_tags"] += 1
-                batch_changed = True
-            elif tag_table_mismatch:
-                batch_changed = True
-            counters["tagged_documents"] += int(bool(entity_types))
-            index.set(
-                f"{STATE_PREFIX}{doc.id}",
-                json.dumps(
-                    {
-                        "version": STATE_VERSION,
-                        "doc_version": doc.version,
-                        "input": fingerprint,
-                        "config": config_hash,
-                        "status": status,
-                        "tags": _tag_state(new_tags),
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-            )
-            pending += 1
-            if pending >= batch_size:
-                if batch_changed:
-                    index.sync_tag_table()
-                index.commit()
-                pending = 0
-                batch_changed = False
-            progress(counters["visited"], total)
-
-        if pending:
-            if batch_changed:
-                index.sync_tag_table()
-            index.commit()
         progress(counters["visited"], total)
         summary: dict[str, int | float] = dict(counters)
         summary["duration_seconds"] = round(time.monotonic() - started, 3)
@@ -414,3 +246,267 @@ def _run_locked(
             index.conn.close()
         if dry_run:
             shutil.rmtree(working_path.parent, ignore_errors=True)
+
+
+def _new_counters() -> Counter[str]:
+    keys = (
+        "visited",
+        "analyzed",
+        "analyzed_text",
+        "cache_hits",
+        "no_text",
+        "partial",
+        "tagged_documents",
+        "updated_tags",
+        "failed",
+        "analysis_errors",
+        "malformed_content",
+        "malformed_filename",
+        "malformed_tags",
+        "state_invalidated",
+    )
+    return Counter(dict.fromkeys(keys, 0))
+
+
+def _prepare_state(
+    index: Sist2IndexAdapter, config: Config, counters: Counter[str]
+) -> tuple[bytes, str, bool]:
+    key = _index_key(index)
+    config_hash = _config_fingerprint(config)
+    descriptor_id = str(index.descriptor.id)
+    try:
+        meta_raw = index.get(META_KEY)
+        meta: dict[str, Any] = json.loads(meta_raw) if meta_raw else {}
+    except json.JSONDecodeError:
+        meta = {}
+    identity_valid = (
+        bool(meta)
+        and meta.get("index_id") == descriptor_id
+        and meta.get("schema") == STATE_VERSION
+    )
+    if meta and not identity_valid:
+        counters["state_invalidated"] += 1
+    index.set(
+        META_KEY,
+        json.dumps(
+            {"schema": STATE_VERSION, "index_id": descriptor_id, "config": config_hash},
+            sort_keys=True,
+        ),
+    )
+    return key, config_hash, identity_valid
+
+
+def _process_documents(
+    index: Sist2IndexAdapter,
+    config: Config,
+    analyzer: PiiAnalyzer,
+    key: bytes,
+    config_hash: str,
+    identity_valid: bool,
+    force: bool,
+    progress: Callable[[int, int], None],
+    total: int,
+    counters: Counter[str],
+) -> None:
+    pending = 0
+    batch_changed = False
+    for doc in index.document_iter():
+        counters["visited"] += 1
+        processed, changed = _process_document(
+            index,
+            doc,
+            config,
+            analyzer,
+            key,
+            config_hash,
+            identity_valid,
+            force,
+            counters,
+        )
+        if processed:
+            pending += 1
+        batch_changed |= changed
+        if pending >= config.processing.commit_batch_size:
+            _commit_batch(index, batch_changed)
+            pending, batch_changed = 0, False
+        progress(counters["visited"], total)
+        if counters["failed"] >= config.processing.max_error_count:
+            break
+    if pending:
+        _commit_batch(index, batch_changed)
+
+
+def _record_failure(counters: Counter[str], category: str) -> None:
+    counters["failed"] += 1
+    counters[category] += 1
+
+
+def _commit_batch(index: Sist2IndexAdapter, changed: bool) -> None:
+    if changed:
+        index.sync_tag_table()
+    index.commit()
+
+
+def _process_document(
+    index: Sist2IndexAdapter,
+    doc: Any,
+    config: Config,
+    analyzer: PiiAnalyzer,
+    key: bytes,
+    config_hash: str,
+    identity_valid: bool,
+    force: bool,
+    counters: Counter[str],
+) -> tuple[bool, bool]:
+    data = _document_data(index, doc, config, key, counters)
+    if data is None:
+        return False, False
+    if _is_cached(data, config_hash, identity_valid, force):
+        counters["cache_hits"] += 1
+        counters["tagged_documents"] += int(any(map(is_owned_tag, data.json_tags)))
+        return False, False
+    counters["analyzed"] += 1
+    result = _analyze_document(data, config, analyzer, counters)
+    if result is None:
+        return False, False
+    entities, status, partial = result
+    desired = desired_tags(entities, config.tags.color)
+    if partial:
+        desired = sorted(
+            set(desired) | _recolored_owned_tags(data.existing_tags, config)
+        )
+    new_tags = merge_tags(data.existing_tags, desired)
+    changed = new_tags != data.json_tags or data.table_mismatch
+    if new_tags != data.json_tags:
+        data.doc.json_data["tag"] = new_tags
+        index.update_document(data.doc)
+        counters["updated_tags"] += 1
+    counters["tagged_documents"] += int(bool(entities))
+    _store_state(index, data, config_hash, status, new_tags)
+    return True, changed
+
+
+def _document_data(
+    index: Sist2IndexAdapter,
+    doc: Any,
+    config: Config,
+    key: bytes,
+    counters: Counter[str],
+) -> DocumentData | None:
+    content = doc.json_data.get("content")
+    if content is not None and not isinstance(content, str):
+        _record_failure(counters, "malformed_content")
+        return None
+    filename = doc.json_data.get("name") if config.analysis.include_filename else None
+    if filename is not None and not isinstance(filename, str):
+        _record_failure(counters, "malformed_filename")
+        return None
+    json_tags = doc.json_data.get("tag") or []
+    if not isinstance(json_tags, list):
+        _record_failure(counters, "malformed_tags")
+        return None
+    try:
+        merge_tags(json_tags, [])
+    except ValueError:
+        _record_failure(counters, "malformed_tags")
+        return None
+    table_tags = index.document_tags(doc.id)
+    state_raw = index.get(f"{STATE_PREFIX}{doc.id}")
+    try:
+        old_state: dict[str, Any] = json.loads(state_raw) if state_raw else {}
+    except json.JSONDecodeError:
+        old_state = {}
+    text = content or ""
+    return DocumentData(
+        doc,
+        text,
+        filename,
+        _input_fingerprint(key, text, filename),
+        old_state,
+        json_tags,
+        list(dict.fromkeys(json_tags + table_tags)),
+        set(json_tags) != set(table_tags),
+    )
+
+
+def _is_cached(
+    data: DocumentData, config_hash: str, identity_valid: bool, force: bool
+) -> bool:
+    old = data.old_state
+    return (
+        not force
+        and identity_valid
+        and old.get("status") in {"success", "no_text"}
+        and old.get("input") == data.fingerprint
+        and old.get("config") == config_hash
+        and old.get("doc_version") == data.doc.version
+        and old.get("tags") == _tag_state(data.json_tags)
+        and not data.table_mismatch
+    )
+
+
+def _analyze_document(
+    data: DocumentData,
+    config: Config,
+    analyzer: PiiAnalyzer,
+    counters: Counter[str],
+) -> tuple[set[str], str, bool] | None:
+    partial = bool(
+        config.analysis.max_document_chars
+        and len(data.text) > config.analysis.max_document_chars
+    )
+    text = data.text[: config.analysis.max_document_chars] if partial else data.text
+    entities: set[str] = set()
+    if text.strip():
+        counters["analyzed_text"] += 1
+        try:
+            entities.update(_analyze_field(analyzer, text, config))
+        except Exception:
+            _record_failure(counters, "analysis_errors")
+            return None
+    else:
+        counters["no_text"] += 1
+    if data.filename:
+        try:
+            entities.update(_analyze_field(analyzer, data.filename, config))
+        except Exception:
+            _record_failure(counters, "analysis_errors")
+            return None
+    counters["partial"] += int(partial)
+    return (
+        entities,
+        "partial" if partial else ("success" if text.strip() else "no_text"),
+        partial,
+    )
+
+
+def _recolored_owned_tags(tags: list[str], config: Config) -> set[str]:
+    return {
+        f"{tag.split('.#', 1)[0]}.{config.tags.color}"
+        for tag in tags
+        if is_owned_tag(tag)
+    }
+
+
+def _store_state(
+    index: Sist2IndexAdapter,
+    data: DocumentData,
+    config_hash: str,
+    status: str,
+    tags: list[str],
+) -> None:
+    index.set(
+        f"{STATE_PREFIX}{data.doc.id}",
+        json.dumps(
+            {
+                "version": STATE_VERSION,
+                "doc_version": data.doc.version,
+                "input": data.fingerprint,
+                "config": config_hash,
+                "status": status,
+                "tags": _tag_state(tags),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
