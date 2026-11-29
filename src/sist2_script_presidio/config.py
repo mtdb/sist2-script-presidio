@@ -135,6 +135,29 @@ def _load_analysis(root: dict[str, Any], defaults: Config) -> AnalysisConfig:
             "include_filename",
         },
     )
+    entities = _entities(raw, defaults)
+    thresholds = _entity_thresholds(raw, entities, defaults)
+    regions = _phone_regions(raw, defaults)
+    chunk_chars, overlap, max_chars = _chunk_settings(raw, defaults)
+    score_threshold = _threshold(
+        raw.get("score_threshold", defaults.analysis.score_threshold), "score_threshold"
+    )
+    include_filename = raw.get("include_filename", defaults.analysis.include_filename)
+    if not isinstance(include_filename, bool):
+        raise ConfigurationError("include_filename must be boolean")
+    return AnalysisConfig(
+        entities,
+        score_threshold,
+        thresholds,
+        regions,
+        chunk_chars,
+        overlap,
+        max_chars,
+        include_filename,
+    )
+
+
+def _entities(raw: dict[str, Any], defaults: Config) -> tuple[str, ...]:
     entities = raw.get("entities", defaults.analysis.entities)
     if (
         not isinstance(entities, list | tuple)
@@ -143,6 +166,12 @@ def _load_analysis(root: dict[str, Any], defaults: Config) -> AnalysisConfig:
         or len(set(entities)) != len(entities)
     ):
         raise ConfigurationError("analysis.entities must be a nonempty list of names")
+    return tuple(entities)
+
+
+def _entity_thresholds(
+    raw: dict[str, Any], entities: tuple[str, ...], defaults: Config
+) -> dict[str, float]:
     default_thresholds = {
         entity: threshold
         for entity, threshold in {"EMAIL_ADDRESS": 0.5, "ES_PASSPORT": 0.05}.items()
@@ -158,9 +187,10 @@ def _load_analysis(root: dict[str, Any], defaults: Config) -> AnalysisConfig:
     entity_thresholds = {
         key: _threshold(value, key) for key, value in entity_thresholds.items()
     }
-    score_threshold = _threshold(
-        raw.get("score_threshold", defaults.analysis.score_threshold), "score_threshold"
-    )
+    return entity_thresholds
+
+
+def _phone_regions(raw: dict[str, Any], defaults: Config) -> tuple[str, ...]:
     phone_regions = raw.get("phone_regions", defaults.analysis.phone_regions)
     if (
         not isinstance(phone_regions, list | tuple)
@@ -173,6 +203,10 @@ def _load_analysis(root: dict[str, Any], defaults: Config) -> AnalysisConfig:
         raise ConfigurationError(
             "phone_regions must be two-letter uppercase region codes"
         )
+    return tuple(phone_regions)
+
+
+def _chunk_settings(raw: dict[str, Any], defaults: Config) -> tuple[int, int, int]:
     chunk_chars = raw.get("chunk_chars", defaults.analysis.chunk_chars)
     overlap_chars = raw.get("overlap_chars", defaults.analysis.overlap_chars)
     max_document_chars = raw.get(
@@ -198,20 +232,7 @@ def _load_analysis(root: dict[str, Any], defaults: Config) -> AnalysisConfig:
         or max_document_chars < 0
     ):
         raise ConfigurationError("max_document_chars must be a nonnegative integer")
-    include_filename = raw.get("include_filename", defaults.analysis.include_filename)
-    if not isinstance(include_filename, bool):
-        raise ConfigurationError("include_filename must be boolean")
-
-    return AnalysisConfig(
-        tuple(entities),
-        score_threshold,
-        entity_thresholds,
-        tuple(phone_regions),
-        chunk_chars,
-        overlap_chars,
-        max_document_chars,
-        include_filename,
-    )
+    return chunk_chars, overlap_chars, max_document_chars
 
 
 def _load_tags(root: dict[str, Any], defaults: Config) -> TagConfig:
