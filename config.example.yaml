@@ -1,0 +1,32 @@
+schema_version: 1
+languages: [es, en]
+nlp:
+  models:
+    es: es_core_news_md
+    en: en_core_web_sm
+analysis:
+  entities:
+    - PERSON
+    - EMAIL_ADDRESS
+    - PHONE_NUMBER
+    - IBAN_CODE
+    - CREDIT_CARD
+    - ES_NIF
+    - ES_NIE
+    - ES_PASSPORT
+  score_threshold: 0.60
+  entity_thresholds:
+    EMAIL_ADDRESS: 0.50
+    PERSON: 0.80
+    ES_PASSPORT: 0.05
+  phone_regions: [ES, US, GB]
+  chunk_chars: 12000
+  overlap_chars: 512
+  max_document_chars: 0
+  include_filename: false
+tags:
+  color: '#dc2626'
+processing:
+  commit_batch_size: 32
+  busy_timeout_ms: 5000
+  max_error_count: 50

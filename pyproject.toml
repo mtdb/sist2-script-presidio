@@ -4,8 +4,15 @@ version = "0.1.0"
 description = "sist2-script-presidio"
 authors = [{ name = "Mauricio Reyes" }]
 readme = "README.md"
-requires-python = ">=3.13"
-dependencies = []
+requires-python = ">=3.12"
+dependencies = [
+    "presidio-analyzer==2.2.366",
+    "PyYAML>=6.0.2,<7",
+    "sist2-python @ git+https://github.com/sist2app/sist2-python.git@2.1",
+    "spacy>=3.8.11,<3.9",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+    "es-core-news-md @ https://github.com/explosion/spacy-models/releases/download/es_core_news_md-3.8.0/es_core_news_md-3.8.0-py3-none-any.whl",
+]
 
 [build-system]
 requires = ["uv_build>=0.11.26,<0.12.0"]
@@ -17,6 +24,7 @@ dev = [
     "pre-commit>=4.7.0",
     "pytest>=8",
     "ruff>=0.17.4",
+    "types-PyYAML>=6.0.12",
 ]
 
 [tool.ruff]
@@ -34,3 +42,6 @@ files = ["src"]
 
 [tool.uv.build-backend]
 module-name = "sist2_script_presidio"
+
+[project.scripts]
+sist2-script-presidio = "sist2_script_presidio.cli:main"
