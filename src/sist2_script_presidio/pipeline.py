@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import hmac
 import importlib.metadata
+import itertools
 import json
 import os
 import secrets
@@ -193,12 +194,16 @@ def run_pipeline(
             }
             if not set(required_columns).issubset(tables):
                 raise IndexError("file does not contain a supported sist2 scan index")
+            table_names = ",".join(f"'{t}'" for t in required_columns)
+            all_columns = check.execute(
+                "SELECT m.name, p.name FROM sqlite_master m, "
+                f"pragma_table_info(m.name) p WHERE m.name IN ({table_names})"
+            ).fetchall()
+            columns_by_table: dict[str, set[str]] = {}
+            for t, c in all_columns:
+                columns_by_table.setdefault(t, set()).add(c)
             for table, required in required_columns.items():
-                columns = {
-                    row[1]
-                    for row in check.execute(f"PRAGMA table_info({table})").fetchall()
-                }
-                if not required.issubset(columns):
+                if not required.issubset(columns_by_table.get(table, set())):
                     raise IndexError(
                         "file does not contain a supported sist2 scan index"
                     )
@@ -305,6 +310,50 @@ def _prepare_state(
     return key, config_hash, identity_valid
 
 
+def _process_chunk(
+    chunk: list[Any],
+    index: Sist2IndexAdapter,
+    config: Config,
+    analyzer: PiiAnalyzer,
+    key: bytes,
+    config_hash: str,
+    identity_valid: bool,
+    force: bool,
+    counters: Counter[str],
+    pending: int,
+    batch_changed: bool,
+) -> tuple[int, bool, float]:
+    tags_by_id = index.document_tags_bulk([doc.id for doc in chunk])
+    tag_sync_seconds = 0.0
+
+    for doc in chunk:
+        counters["visited"] += 1
+        table_tags = tags_by_id.get(doc.id, [])
+        state_raw = index.get(f"{STATE_PREFIX}{doc.id}")
+
+        processed, changed = _process_document(
+            index,
+            doc,
+            config,
+            analyzer,
+            key,
+            config_hash,
+            identity_valid,
+            force,
+            counters,
+            table_tags,
+            state_raw,
+        )
+        if processed:
+            pending += 1
+        batch_changed |= changed
+        if pending >= config.processing.commit_batch_size:
+            tag_sync_seconds += _commit_batch(index, batch_changed)
+            pending, batch_changed = 0, False
+
+    return pending, batch_changed, tag_sync_seconds
+
+
 def _process_documents(
     index: Sist2IndexAdapter,
     config: Config,
@@ -321,14 +370,16 @@ def _process_documents(
     pending = 0
     batch_changed = False
     tag_sync_seconds = 0.0
-    for doc in index.document_iter():
+
+    doc_iter = index.document_iter()
+    while chunk := list(itertools.islice(doc_iter, 1000)):
         if stop_event is not None and stop_event.is_set():
             counters["interrupted"] = 1
             break
-        counters["visited"] += 1
-        processed, changed = _process_document(
+
+        pending, batch_changed, sync_sec = _process_chunk(
+            chunk,
             index,
-            doc,
             config,
             analyzer,
             key,
@@ -336,20 +387,19 @@ def _process_documents(
             identity_valid,
             force,
             counters,
+            pending,
+            batch_changed,
         )
-        if processed:
-            pending += 1
-        batch_changed |= changed
-        if pending >= config.processing.commit_batch_size:
-            tag_sync_seconds += _commit_batch(index, batch_changed)
-            pending, batch_changed = 0, False
+        tag_sync_seconds += sync_sec
+
         progress(counters["visited"], total)
         if stop_event is not None and stop_event.is_set():
             counters["interrupted"] = 1
             break
         if counters["failed"] >= config.processing.max_error_count:
             break
-    if pending:
+
+    if pending or batch_changed:
         tag_sync_seconds += _commit_batch(index, batch_changed)
     return tag_sync_seconds
 
@@ -379,8 +429,10 @@ def _process_document(
     identity_valid: bool,
     force: bool,
     counters: Counter[str],
+    table_tags: list[str],
+    state_raw: str | None,
 ) -> tuple[bool, bool]:
-    data = _document_data(index, doc, config, key, counters)
+    data = _document_data(doc, config, key, counters, table_tags, state_raw)
     if data is None:
         return False, False
     if _is_cached(data, config_hash, identity_valid, force):
@@ -409,13 +461,9 @@ def _process_document(
     return True, changed
 
 
-def _document_data(
-    index: Sist2IndexAdapter,
-    doc: Any,
-    config: Config,
-    key: bytes,
-    counters: Counter[str],
-) -> DocumentData | None:
+def _extract_document_fields(
+    doc: Any, config: Config, counters: Counter[str]
+) -> tuple[str, str | None, list[str]] | None:
     content = doc.json_data.get("content")
     if content is not None and not isinstance(content, str):
         _record_failure(counters, "malformed_content")
@@ -433,13 +481,26 @@ def _document_data(
     except ValueError:
         _record_failure(counters, "malformed_tags")
         return None
-    table_tags = index.document_tags(doc.id)
-    state_raw = index.get(f"{STATE_PREFIX}{doc.id}")
+    return content or "", filename, json_tags
+
+
+def _document_data(
+    doc: Any,
+    config: Config,
+    key: bytes,
+    counters: Counter[str],
+    table_tags: list[str],
+    state_raw: str | None,
+) -> DocumentData | None:
+    fields = _extract_document_fields(doc, config, counters)
+    if fields is None:
+        return None
+    text, filename, json_tags = fields
+
     try:
         old_state: dict[str, Any] = json.loads(state_raw) if state_raw else {}
     except json.JSONDecodeError:
         old_state = {}
-    text = content or ""
     return DocumentData(
         doc,
         text,
@@ -468,37 +529,42 @@ def _is_cached(
     )
 
 
+def _analyze_field_safe(
+    analyzer: PiiAnalyzer, text: str, config: Config, counters: Counter[str]
+) -> set[str] | None:
+    try:
+        return _analyze_field(analyzer, text, config)
+    except Exception:
+        _record_failure(counters, "analysis_errors")
+        return None
+
+
 def _analyze_document(
     data: DocumentData,
     config: Config,
     analyzer: PiiAnalyzer,
     counters: Counter[str],
 ) -> tuple[set[str], str, bool] | None:
-    partial = bool(
-        config.analysis.max_document_chars
-        and len(data.text) > config.analysis.max_document_chars
-    )
-    text = data.text[: config.analysis.max_document_chars] if partial else data.text
+    max_chars = config.analysis.max_document_chars
+    partial = bool(max_chars and len(data.text) > max_chars)
+    text = data.text[:max_chars] if partial else data.text
+
     entities: set[str] = set()
     if text.strip():
         counters["analyzed_text"] += 1
-        try:
-            entities.update(_analyze_field(analyzer, text, config))
-        except (
-            Exception
-        ):  # Engine exceptions may contain input text; retain tags and retry.
-            _record_failure(counters, "analysis_errors")
+        text_entities = _analyze_field_safe(analyzer, text, config, counters)
+        if text_entities is None:
             return None
+        entities.update(text_entities)
     else:
         counters["no_text"] += 1
+
     if data.filename:
-        try:
-            entities.update(_analyze_field(analyzer, data.filename, config))
-        except (
-            Exception
-        ):  # Do not persist success if optional filename analysis failed.
-            _record_failure(counters, "analysis_errors")
+        file_entities = _analyze_field_safe(analyzer, data.filename, config, counters)
+        if file_entities is None:
             return None
+        entities.update(file_entities)
+
     counters["partial"] += int(partial)
     return (
         entities,

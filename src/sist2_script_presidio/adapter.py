@@ -66,6 +66,22 @@ class Sist2IndexAdapter:
             raise RuntimeError("sist2 tag table contains a malformed tag")
         return [row[0] for row in rows]
 
+    def document_tags_bulk(self, document_ids: list[int]) -> dict[int, list[str]]:
+        """Read the tag table for multiple documents in a single query."""
+        if not document_ids:
+            return {}
+        placeholders = ",".join("?" for _ in document_ids)
+        rows = self.conn.execute(
+            f"SELECT id, tag FROM tag WHERE id IN ({placeholders}) ORDER BY id, tag",
+            document_ids,
+        ).fetchall()
+        result: dict[int, list[str]] = {doc_id: [] for doc_id in document_ids}
+        for doc_id, tag in rows:
+            if not isinstance(tag, str) or not isinstance(doc_id, int):
+                raise RuntimeError("sist2 tag table contains malformed data")
+            result[doc_id].append(tag)
+        return result
+
     def sync_tag_table(self) -> None:
         self._index.sync_tag_table()
 
