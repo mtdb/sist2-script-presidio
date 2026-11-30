@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -22,7 +23,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sist2_script_presidio.adapter import Sist2IndexAdapter, print_sist2_progress
+from sist2_script_presidio.adapter import (
+    Document,
+    Sist2IndexAdapter,
+    print_sist2_progress,
+)
 from sist2_script_presidio.analyzer import PiiAnalyzer
 from sist2_script_presidio.chunking import text_chunks
 from sist2_script_presidio.config import Config
@@ -31,11 +36,12 @@ from sist2_script_presidio.tagging import desired_tags, is_owned_tag, merge_tags
 STATE_PREFIX = "presidio:v1:doc:"
 META_KEY = "presidio:v1:meta"
 STATE_VERSION = 1
+DOCUMENT_CHUNK_SIZE = 1000
 
 
 @dataclass
 class DocumentData:
-    doc: Any
+    doc: Document
     text: str
     filename: str | None
     fingerprint: str
@@ -43,6 +49,44 @@ class DocumentData:
     json_tags: list[str]
     existing_tags: list[str]
     table_mismatch: bool
+
+
+@dataclass(frozen=True)
+class _RunContext:
+    """Immutable collaborators shared by every document in one run."""
+
+    index: Sist2IndexAdapter
+    config: Config
+    analyzer: PiiAnalyzer
+    key: bytes
+    config_hash: str
+    identity_valid: bool
+    force: bool
+    counters: Counter[str]
+
+
+@dataclass
+class _BatchState:
+    """Uncommitted document work plus time spent syncing the tag table."""
+
+    pending: int = 0
+    changed: bool = False
+    tag_sync_seconds: float = 0.0
+
+    def record(self, processed: bool, changed: bool) -> None:
+        self.pending += int(processed)
+        self.changed = self.changed or changed
+
+    def flush(self, index: Sist2IndexAdapter) -> None:
+        if not self.pending and not self.changed:
+            return
+        self.tag_sync_seconds += _commit_batch(index, self.changed)
+        self.pending = 0
+        self.changed = False
+
+    def flush_if_due(self, index: Sist2IndexAdapter, batch_size: int) -> None:
+        if self.pending >= batch_size:
+            self.flush(index)
 
 
 class IndexError(RuntimeError):
@@ -92,8 +136,6 @@ def _secure_backup(source: Path) -> Path:
     os.chmod(directory, 0o700)
     target = directory / "index.sist2"
     try:
-        import sqlite3
-
         fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         os.close(fd)
         source_uri = f"{source.resolve().as_uri()}?mode=ro"
@@ -102,9 +144,7 @@ def _secure_backup(source: Path) -> Path:
             sqlite3.connect(target) as dst,
         ):
             src.backup(dst)
-    except (
-        Exception
-    ):  # Clean up every backup artifact, then preserve the startup failure.
+    except Exception:  # Clean up every backup artifact, then preserve the failure.
         shutil.rmtree(directory, ignore_errors=True)
         raise
     return target
@@ -156,9 +196,18 @@ def run_pipeline(
 ) -> dict[str, int | float]:
     """Analyze and tag an index, returning aggregate counters only."""
     started = time.monotonic()
+    _validate_index(index_path)
+    analyzer = analyzer_factory(config)
+    with _index_lock(index_path):
+        return _run_locked(
+            index_path, config, analyzer, force, dry_run, progress, started, stop_event
+        )
+
+
+def _validate_index(index_path: Path) -> None:
+    """Reject anything that is not a readable, supported sist2 scan index."""
     if not index_path.is_file():
         raise IndexError("index path does not exist or is not a regular file")
-    import sqlite3
 
     try:
         index_uri = f"{index_path.resolve().as_uri()}?mode=ro"
@@ -194,14 +243,14 @@ def run_pipeline(
             }
             if not set(required_columns).issubset(tables):
                 raise IndexError("file does not contain a supported sist2 scan index")
-            table_names = ",".join(f"'{t}'" for t in required_columns)
+            table_names = ",".join(f"'{name}'" for name in required_columns)
             all_columns = check.execute(
                 "SELECT m.name, p.name FROM sqlite_master m, "
                 f"pragma_table_info(m.name) p WHERE m.name IN ({table_names})"
             ).fetchall()
             columns_by_table: dict[str, set[str]] = {}
-            for t, c in all_columns:
-                columns_by_table.setdefault(t, set()).add(c)
+            for table, column in all_columns:
+                columns_by_table.setdefault(table, set()).add(column)
             for table, required in required_columns.items():
                 if not required.issubset(columns_by_table.get(table, set())):
                     raise IndexError(
@@ -209,12 +258,6 @@ def run_pipeline(
                     )
     except sqlite3.Error as exc:
         raise IndexError("index is not a readable SQLite database") from exc
-
-    analyzer = analyzer_factory(config)
-    with _index_lock(index_path):
-        return _run_locked(
-            index_path, config, analyzer, force, dry_run, progress, started, stop_event
-        )
 
 
 def _run_locked(
@@ -228,26 +271,24 @@ def _run_locked(
     stop_event: threading.Event | None,
 ) -> dict[str, int | float]:
     working_path = _secure_backup(index_path) if dry_run else index_path
-    counters = _new_counters()
     index: Sist2IndexAdapter | None = None
     try:
         index = Sist2IndexAdapter(working_path)
         index.conn.execute(f"PRAGMA busy_timeout={config.processing.busy_timeout_ms}")
         total = index.document_count()
+        counters = _new_counters()
         key, config_hash, identity_valid = _prepare_state(index, config, counters)
-        tag_sync_seconds = _process_documents(
-            index,
-            config,
-            analyzer,
-            key,
-            config_hash,
-            identity_valid,
-            force,
-            progress,
-            total,
-            counters,
-            stop_event,
+        context = _RunContext(
+            index=index,
+            config=config,
+            analyzer=analyzer,
+            key=key,
+            config_hash=config_hash,
+            identity_valid=identity_valid,
+            force=force,
+            counters=counters,
         )
+        tag_sync_seconds = _process_documents(context, progress, total, stop_event)
         progress(counters["visited"], total)
         summary: dict[str, int | float] = dict(counters)
         summary["duration_seconds"] = round(time.monotonic() - started, 3)
@@ -311,97 +352,47 @@ def _prepare_state(
 
 
 def _process_chunk(
-    chunk: list[Any],
-    index: Sist2IndexAdapter,
-    config: Config,
-    analyzer: PiiAnalyzer,
-    key: bytes,
-    config_hash: str,
-    identity_valid: bool,
-    force: bool,
-    counters: Counter[str],
-    pending: int,
-    batch_changed: bool,
-) -> tuple[int, bool, float]:
-    tags_by_id = index.document_tags_bulk([doc.id for doc in chunk])
-    tag_sync_seconds = 0.0
+    context: _RunContext, chunk: list[Document], batch: _BatchState
+) -> None:
+    tags_by_id = context.index.document_tags_bulk([doc.id for doc in chunk])
 
     for doc in chunk:
-        counters["visited"] += 1
+        context.counters["visited"] += 1
         table_tags = tags_by_id.get(doc.id, [])
-        state_raw = index.get(f"{STATE_PREFIX}{doc.id}")
-
-        processed, changed = _process_document(
-            index,
-            doc,
-            config,
-            analyzer,
-            key,
-            config_hash,
-            identity_valid,
-            force,
-            counters,
-            table_tags,
-            state_raw,
-        )
-        if processed:
-            pending += 1
-        batch_changed |= changed
-        if pending >= config.processing.commit_batch_size:
-            tag_sync_seconds += _commit_batch(index, batch_changed)
-            pending, batch_changed = 0, False
-
-    return pending, batch_changed, tag_sync_seconds
+        state_raw = context.index.get(f"{STATE_PREFIX}{doc.id}")
+        processed, changed = _process_document(context, doc, table_tags, state_raw)
+        batch.record(processed, changed)
+        batch.flush_if_due(context.index, context.config.processing.commit_batch_size)
 
 
 def _process_documents(
-    index: Sist2IndexAdapter,
-    config: Config,
-    analyzer: PiiAnalyzer,
-    key: bytes,
-    config_hash: str,
-    identity_valid: bool,
-    force: bool,
+    context: _RunContext,
     progress: Callable[[int, int], None],
     total: int,
-    counters: Counter[str],
     stop_event: threading.Event | None,
 ) -> float:
-    pending = 0
-    batch_changed = False
-    tag_sync_seconds = 0.0
-
-    doc_iter = index.document_iter()
-    while chunk := list(itertools.islice(doc_iter, 1000)):
-        if stop_event is not None and stop_event.is_set():
-            counters["interrupted"] = 1
+    batch = _BatchState()
+    doc_iter = context.index.document_iter()
+    while chunk := list(itertools.islice(doc_iter, DOCUMENT_CHUNK_SIZE)):
+        if _should_halt(context, stop_event):
             break
 
-        pending, batch_changed, sync_sec = _process_chunk(
-            chunk,
-            index,
-            config,
-            analyzer,
-            key,
-            config_hash,
-            identity_valid,
-            force,
-            counters,
-            pending,
-            batch_changed,
-        )
-        tag_sync_seconds += sync_sec
+        _process_chunk(context, chunk, batch)
+        progress(context.counters["visited"], total)
 
-        progress(counters["visited"], total)
-        if stop_event is not None and stop_event.is_set():
-            counters["interrupted"] = 1
-            break
-        if counters["failed"] >= config.processing.max_error_count:
+        if _should_halt(context, stop_event):
             break
 
-    if pending or batch_changed:
-        tag_sync_seconds += _commit_batch(index, batch_changed)
-    return tag_sync_seconds
+    batch.flush(context.index)
+    return batch.tag_sync_seconds
+
+
+def _should_halt(context: _RunContext, stop_event: threading.Event | None) -> bool:
+    """Report whether the run must stop between chunks."""
+    if stop_event is not None and stop_event.is_set():
+        context.counters["interrupted"] = 1
+        return True
+    return context.counters["failed"] >= context.config.processing.max_error_count
 
 
 def _record_failure(counters: Counter[str], category: str) -> None:
@@ -420,49 +411,56 @@ def _commit_batch(index: Sist2IndexAdapter, changed: bool) -> float:
 
 
 def _process_document(
-    index: Sist2IndexAdapter,
-    doc: Any,
-    config: Config,
-    analyzer: PiiAnalyzer,
-    key: bytes,
-    config_hash: str,
-    identity_valid: bool,
-    force: bool,
-    counters: Counter[str],
+    context: _RunContext,
+    doc: Document,
     table_tags: list[str],
     state_raw: str | None,
 ) -> tuple[bool, bool]:
-    data = _document_data(doc, config, key, counters, table_tags, state_raw)
+    data = _document_data(context, doc, table_tags, state_raw)
     if data is None:
         return False, False
-    if _is_cached(data, config_hash, identity_valid, force):
-        counters["cache_hits"] += 1
-        counters["tagged_documents"] += int(any(map(is_owned_tag, data.existing_tags)))
+    if _is_cached(data, context):
+        context.counters["cache_hits"] += 1
+        _count_tagged(context.counters, data.existing_tags)
         return False, False
-    counters["analyzed"] += 1
-    result = _analyze_document(data, config, analyzer, counters)
+
+    context.counters["analyzed"] += 1
+    result = _analyze_document(data, context.config, context.analyzer, context.counters)
     if result is None:
-        counters["tagged_documents"] += int(any(map(is_owned_tag, data.existing_tags)))
+        _count_tagged(context.counters, data.existing_tags)
         return False, False
+
     entities, status, partial = result
+    new_tags = _desired_document_tags(data, entities, partial, context.config)
+    changed = new_tags != data.json_tags or data.table_mismatch
+    if new_tags != data.json_tags:
+        data.doc.json_data["tag"] = new_tags
+        context.index.update_document(data.doc)
+        context.counters["updated_tags"] += 1
+
+    _count_tagged(context.counters, new_tags)
+    _store_state(context.index, data, context.config_hash, status, new_tags)
+    return True, changed
+
+
+def _count_tagged(counters: Counter[str], tags: list[str]) -> None:
+    counters["tagged_documents"] += int(any(map(is_owned_tag, tags)))
+
+
+def _desired_document_tags(
+    data: DocumentData, entities: set[str], partial: bool, config: Config
+) -> list[str]:
+    """Merge new entity tags with unrelated tags, keeping existing ones on partial."""
     desired = desired_tags(entities, config.tags.color)
     if partial:
         desired = sorted(
             set(desired) | _recolored_owned_tags(data.existing_tags, config)
         )
-    new_tags = merge_tags(data.existing_tags, desired)
-    changed = new_tags != data.json_tags or data.table_mismatch
-    if new_tags != data.json_tags:
-        data.doc.json_data["tag"] = new_tags
-        index.update_document(data.doc)
-        counters["updated_tags"] += 1
-    counters["tagged_documents"] += int(any(map(is_owned_tag, new_tags)))
-    _store_state(index, data, config_hash, status, new_tags)
-    return True, changed
+    return merge_tags(data.existing_tags, desired)
 
 
 def _extract_document_fields(
-    doc: Any, config: Config, counters: Counter[str]
+    doc: Document, config: Config, counters: Counter[str]
 ) -> tuple[str, str | None, list[str]] | None:
     content = doc.json_data.get("content")
     if content is not None and not isinstance(content, str):
@@ -472,27 +470,33 @@ def _extract_document_fields(
     if filename is not None and not isinstance(filename, str):
         _record_failure(counters, "malformed_filename")
         return None
-    json_tags = doc.json_data.get("tag") or []
-    if not isinstance(json_tags, list):
-        _record_failure(counters, "malformed_tags")
-        return None
-    try:
-        merge_tags(json_tags, [])
-    except ValueError:
-        _record_failure(counters, "malformed_tags")
+    json_tags = _validated_json_tags(doc, counters)
+    if json_tags is None:
         return None
     return content or "", filename, json_tags
 
 
+def _validated_json_tags(doc: Document, counters: Counter[str]) -> list[str] | None:
+    """Return mergeable JSON tags, recording one failure for malformed values."""
+    tags = doc.json_data.get("tag") or []
+    if not isinstance(tags, list):
+        _record_failure(counters, "malformed_tags")
+        return None
+    try:
+        merge_tags(tags, [])
+    except ValueError:
+        _record_failure(counters, "malformed_tags")
+        return None
+    return tags
+
+
 def _document_data(
-    doc: Any,
-    config: Config,
-    key: bytes,
-    counters: Counter[str],
+    context: _RunContext,
+    doc: Document,
     table_tags: list[str],
     state_raw: str | None,
 ) -> DocumentData | None:
-    fields = _extract_document_fields(doc, config, counters)
+    fields = _extract_document_fields(doc, context.config, context.counters)
     if fields is None:
         return None
     text, filename, json_tags = fields
@@ -505,7 +509,7 @@ def _document_data(
         doc,
         text,
         filename,
-        _input_fingerprint(key, text, filename),
+        _input_fingerprint(context.key, text, filename),
         old_state,
         json_tags,
         list(dict.fromkeys(json_tags + table_tags)),
@@ -513,16 +517,14 @@ def _document_data(
     )
 
 
-def _is_cached(
-    data: DocumentData, config_hash: str, identity_valid: bool, force: bool
-) -> bool:
+def _is_cached(data: DocumentData, context: _RunContext) -> bool:
     old = data.old_state
     return (
-        not force
-        and identity_valid
+        not context.force
+        and context.identity_valid
         and old.get("status") in {"success", "no_text"}
         and old.get("input") == data.fingerprint
-        and old.get("config") == config_hash
+        and old.get("config") == context.config_hash
         and old.get("doc_version") == data.doc.version
         and old.get("tags") == _tag_state(data.json_tags)
         and not data.table_mismatch
@@ -532,9 +534,16 @@ def _is_cached(
 def _analyze_field_safe(
     analyzer: PiiAnalyzer, text: str, config: Config, counters: Counter[str]
 ) -> set[str] | None:
+    """Analyze one field, turning analyzer failures into a retried failure.
+
+    The analyzer is a third-party Presidio/spaCy boundary that raises assorted
+    exception types for engine and plugin errors. A single bad field must not
+    abort the whole index run, so the failure is counted here and the document
+    keeps a stale state, which makes the next run analyze it again.
+    """
     try:
         return _analyze_field(analyzer, text, config)
-    except Exception:
+    except Exception:  # Deliberate third-party boundary, see the docstring.
         _record_failure(counters, "analysis_errors")
         return None
 
@@ -545,32 +554,50 @@ def _analyze_document(
     analyzer: PiiAnalyzer,
     counters: Counter[str],
 ) -> tuple[set[str], str, bool] | None:
-    max_chars = config.analysis.max_document_chars
-    partial = bool(max_chars and len(data.text) > max_chars)
-    text = data.text[:max_chars] if partial else data.text
+    """Analyze text and filename, or return None when any field failed."""
+    text, partial = _bounded_text(data.text, config)
+    has_text = bool(text.strip())
+    counters["analyzed_text"] += int(has_text)
+    counters["no_text"] += int(not has_text)
 
-    entities: set[str] = set()
-    if text.strip():
-        counters["analyzed_text"] += 1
-        text_entities = _analyze_field_safe(analyzer, text, config, counters)
-        if text_entities is None:
-            return None
-        entities.update(text_entities)
-    else:
-        counters["no_text"] += 1
-
+    fields = [text] if has_text else []
     if data.filename:
-        file_entities = _analyze_field_safe(analyzer, data.filename, config, counters)
-        if file_entities is None:
-            return None
-        entities.update(file_entities)
+        fields.append(data.filename)
+    entities = _analyze_fields(analyzer, fields, config, counters)
+    if entities is None:
+        return None
 
     counters["partial"] += int(partial)
-    return (
-        entities,
-        "partial" if partial else ("success" if text.strip() else "no_text"),
-        partial,
-    )
+    return entities, _analysis_status(has_text, partial), partial
+
+
+def _bounded_text(text: str, config: Config) -> tuple[str, bool]:
+    """Clamp analysis text to the configured limit and flag truncation."""
+    max_chars = config.analysis.max_document_chars
+    if max_chars and len(text) > max_chars:
+        return text[:max_chars], True
+    return text, False
+
+
+def _analyze_fields(
+    analyzer: PiiAnalyzer,
+    fields: list[str],
+    config: Config,
+    counters: Counter[str],
+) -> set[str] | None:
+    entities: set[str] = set()
+    for field in fields:
+        found = _analyze_field_safe(analyzer, field, config, counters)
+        if found is None:
+            return None
+        entities.update(found)
+    return entities
+
+
+def _analysis_status(has_text: bool, partial: bool) -> str:
+    if partial:
+        return "partial"
+    return "success" if has_text else "no_text"
 
 
 def _recolored_owned_tags(tags: list[str], config: Config) -> set[str]:

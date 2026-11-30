@@ -2,15 +2,24 @@
 
 import signal
 import threading
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from sist2_script_presidio import cli
+from sist2_script_presidio.adapter import Document
 from sist2_script_presidio.chunking import text_chunks
 from sist2_script_presidio.config import Config, ConfigurationError, load_config
+from sist2_script_presidio.pipeline import (
+    DocumentData,
+    _analyze_document,
+    _extract_document_fields,
+    _new_counters,
+    run_pipeline,
+)
 from sist2_script_presidio.pipeline import IndexError as ScanIndexError
-from sist2_script_presidio.pipeline import run_pipeline
 from sist2_script_presidio.tagging import desired_tags, is_owned_tag, merge_tags
 
 
@@ -91,3 +100,117 @@ def test_missing_index_fails_without_creating_a_file(tmp_path: Path) -> None:
     with pytest.raises(ScanIndexError, match="does not exist"):
         run_pipeline(index_path, Config())
     assert not index_path.exists()
+
+
+@dataclass
+class _StubDocument:
+    id: int
+    version: int
+    json_data: dict[str, object]
+
+
+class _StubAnalyzer:
+    def __init__(self, entities: set[str] | None = None) -> None:
+        self.entities = entities or set()
+        self.seen: list[str] = []
+
+    def analyze_types(self, text: str) -> set[str]:
+        self.seen.append(text)
+        if self.entities == {"raise"}:
+            raise RuntimeError("synthetic analyzer failure")
+        return self.entities
+
+
+def _document(
+    text: str = "", filename: str | None = None, tags: list[str] | None = None
+) -> DocumentData:
+    json_data: dict[str, object] = {"content": text}
+    if filename is not None:
+        json_data["name"] = filename
+    if tags is not None:
+        json_data["tag"] = tags
+    doc = _StubDocument(1, 7, json_data)
+    return DocumentData(
+        doc=cast(Document, doc),
+        text=text,
+        filename=filename,
+        fingerprint="fingerprint",
+        old_state={},
+        json_tags=tags or [],
+        existing_tags=tags or [],
+        table_mismatch=False,
+    )
+
+
+def test_malformed_document_fields_are_counted_once() -> None:
+    config = Config()
+    cases: list[tuple[dict[str, object], str]] = [
+        ({"content": b"bytes"}, "malformed_content"),
+        ({"name": 3}, "malformed_filename"),
+        ({"tag": "pii.detected"}, "malformed_tags"),
+        ({"tag": ["pii.detected", 3]}, "malformed_tags"),
+    ]
+    for json_data, category in cases:
+        counters = _new_counters()
+        doc = _StubDocument(1, 7, json_data)
+        with_filename = replace(
+            config,
+            analysis=replace(config.analysis, include_filename=True),
+        )
+        assert _extract_document_fields(doc, with_filename, counters) is None
+        assert counters["failed"] == 1
+        assert counters[category] == 1
+        assert counters["stale_documents"] == 1
+
+
+def test_valid_document_fields_are_extracted() -> None:
+    config = replace(
+        Config(), analysis=replace(Config().analysis, include_filename=True)
+    )
+    doc = _StubDocument(1, 7, {"content": "text", "name": "a.txt", "tag": ["keep"]})
+    counters = _new_counters()
+    assert _extract_document_fields(doc, config, counters) == (
+        "text",
+        "a.txt",
+        ["keep"],
+    )
+    assert counters["failed"] == 0
+
+
+def test_analysis_status_covers_empty_partial_and_success() -> None:
+    config = Config()
+    counters = _new_counters()
+    assert _analyze_document(_document(), config, _StubAnalyzer(), counters) == (
+        set(),
+        "no_text",
+        False,
+    )
+    assert counters["no_text"] == 1
+
+    short_limit = replace(
+        config, analysis=replace(config.analysis, max_document_chars=4)
+    )
+    counters = _new_counters()
+    analyzer = _StubAnalyzer({"EMAIL_ADDRESS"})
+    assert _analyze_document(
+        _document("long text"), short_limit, analyzer, counters
+    ) == ({"EMAIL_ADDRESS"}, "partial", True)
+    assert analyzer.seen == ["long"]
+    assert counters["partial"] == 1
+
+    counters = _new_counters()
+    assert _analyze_document(
+        _document("text"), config, _StubAnalyzer({"ES_NIF"}), counters
+    ) == ({"ES_NIF"}, "success", False)
+    assert counters["analyzed_text"] == 1
+
+
+def test_analyzer_failure_is_recorded_and_retried() -> None:
+    counters = _new_counters()
+    result = _analyze_document(
+        _document("text"), Config(), _StubAnalyzer({"raise"}), counters
+    )
+    assert result is None
+    assert counters["failed"] == 1
+    assert counters["analysis_errors"] == 1
+    assert counters["stale_documents"] == 1
