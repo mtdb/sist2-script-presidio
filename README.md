@@ -28,8 +28,13 @@ called from another working directory.
 
 ## Scan and analyze
 
-Scan with OCR enabled when OCR text is needed. Tesseract and its `eng` and `spa`
-data files are host dependencies and must be installed before the scan.
+Scan with OCR enabled when OCR text is needed. OCR is performed by sist2, not by
+this plugin; the plugin only analyzes text sist2 has already extracted. The
+tested static sist2 4.2.3 binary reads Tesseract language data from a
+`tessdata/` directory under its working directory. Provide trained-data files
+for the languages selected with `--ocr-lang` (the English and Spanish models
+are not a substitute for Tesseract language data). The README's `spa+eng`
+example therefore requires both `spa.traineddata` and `eng.traineddata` there.
 
 ```sh
 sist2 scan --ocr-images --ocr-ebooks --ocr-lang spa+eng \
@@ -81,8 +86,11 @@ to the tested sist2 executable:
 SIST2_BIN=/path/to/sist2 ./.venv/bin/pytest -q tests/test_sist2_integration.py
 ```
 
-The OCR acceptance test also needs ImageMagick and a Tesseract `eng.traineddata`
-file. Point `SIST2_TESSDATA` at its containing directory:
+The OCR acceptance tests need the tested sist2 binary, ImageMagick (including
+the `magick` command), and an `eng.traineddata` file; they do not require the
+Tesseract executable. Set `SIST2_TESSDATA` to the directory containing that
+file. The tests copy it into `tessdata/` under sist2's working directory before
+scanning:
 
 ```sh
 SIST2_BIN=/path/to/sist2 SIST2_TESSDATA=/usr/share/tessdata \
